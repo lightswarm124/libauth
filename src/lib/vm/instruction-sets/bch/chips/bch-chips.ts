@@ -1,4 +1,6 @@
 export * from './bch-chips-crypto.js';
+export * from './bch-chips-costs.js';
+export * from './bch-chips-ec.js';
 export * from './bch-chips-descriptions.js';
 export * from './bch-chips-errors.js';
 export * from './bch-chips-instruction-set.js';

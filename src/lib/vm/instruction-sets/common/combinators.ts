@@ -1,3 +1,4 @@
+/* eslint-disable functional/no-conditional-statements, functional/no-expression-statements */
 import type {
   AuthenticationProgramStateControlStack,
   AuthenticationProgramStateError,
@@ -20,7 +21,7 @@ export const incrementOperationCount =
   ): Operation<State> =>
   (state: State) => {
     const nextState = operation(state);
-    // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
+    // eslint-disable-next-line functional/immutable-data
     nextState.operationCount += 1;
     return nextState;
   };
@@ -274,7 +275,29 @@ export const pushToStack = <State extends AuthenticationProgramStateStack>(
   // eslint-disable-next-line functional/functional-parameters
   ...data: Uint8Array[]
 ) => {
-  // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
+  const resourceState = state as State & {
+    maximumStackItemLength?: number;
+    stackItemLengthExceeded?: number;
+    stackPushedBytes?: number;
+  };
+  const { maximumStackItemLength } = resourceState;
+  const oversizedItem =
+    maximumStackItemLength === undefined
+      ? undefined
+      : data.find((item) => item.length > maximumStackItemLength);
+  if (oversizedItem !== undefined) {
+    // eslint-disable-next-line functional/immutable-data
+    resourceState.stackItemLengthExceeded = oversizedItem.length;
+    return state;
+  }
+  if (resourceState.stackPushedBytes !== undefined) {
+    // eslint-disable-next-line functional/immutable-data
+    resourceState.stackPushedBytes += data.reduce(
+      (total, item) => total + item.length,
+      0,
+    );
+  }
+  // eslint-disable-next-line functional/immutable-data
   state.stack.push(...data);
   return state;
 };
@@ -291,15 +314,28 @@ export const pushToStackChecked = <
 >(
   state: State,
   item: Uint8Array,
-  maximumLength = ConsensusCommon.maximumStackItemLength as number,
+  maximumLength?: number,
 ) => {
-  if (item.length > maximumLength) {
+  const resourceState = state as State & {
+    maximumStackItemLength?: number;
+    stackItemLengthExceeded?: number;
+    stackPushedBytes?: number;
+  };
+  const effectiveMaximumLength =
+    maximumLength ??
+    resourceState.maximumStackItemLength ??
+    (ConsensusCommon.maximumStackItemLength as number);
+  if (item.length > effectiveMaximumLength) {
     return applyError(
       state,
-      `${AuthenticationErrorCommon.exceededMaximumStackItemLength} Item length: ${item.length} bytes.`,
+      `${AuthenticationErrorCommon.exceededMaximumStackItemLength} Item length: ${item.length} bytes; maximum: ${effectiveMaximumLength} bytes.`,
     );
   }
-  // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
+  if (resourceState.stackPushedBytes !== undefined) {
+    // eslint-disable-next-line functional/immutable-data
+    resourceState.stackPushedBytes += item.length;
+  }
+  // eslint-disable-next-line functional/immutable-data
   state.stack.push(item);
   return state;
 };

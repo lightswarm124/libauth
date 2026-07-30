@@ -1,4 +1,7 @@
-import { isPayToScriptHash20 } from '../../../../address/address.js';
+import {
+  isPayToScriptHash20,
+  isPayToScriptHash32,
+} from '../../../../address/address.js';
 import {
   ripemd160 as internalRipemd160,
   secp256k1 as internalSecp256k1,
@@ -59,8 +62,6 @@ import {
   opFromAltStack,
   opGreaterThan,
   opGreaterThanOrEqual,
-  opHash160,
-  opHash256,
   opIfDup,
   opInputBytecode,
   opInputIndex,
@@ -89,11 +90,8 @@ import {
   opPick,
   opReturn,
   opReverseBytes,
-  opRipemd160,
   opRoll,
   opRot,
-  opSha1,
-  opSha256,
   opSize,
   opSplit,
   opSub,
@@ -123,12 +121,29 @@ import {
 } from '../2023/bch-2023.js';
 
 import {
+  ConsensusOperationCostBCHCHIPs,
+  maximumHashDigestIterationsBCHCHIPs,
+} from './bch-chips-costs.js';
+import {
   opCheckMultiSigChipLimits,
   opCheckMultiSigVerifyChipLimits,
   opCheckSigChipLimits,
   opCheckSigVerifyChipLimits,
+  opHash160ChipLimits,
+  opHash256ChipLimits,
+  opRipemd160ChipLimits,
+  opSha1ChipLimits,
+  opSha256ChipLimits,
 } from './bch-chips-crypto.js';
 import {
+  opEcAdd,
+  opEcMul,
+  opEcMultGen,
+  opEcMultMulti,
+  opModInv,
+} from './bch-chips-ec.js';
+import {
+  chargeInstructionCostChipLoops,
   conditionallyEvaluateChipLoops,
   opBegin,
   opElseChipLoops,
@@ -142,6 +157,7 @@ import {
 import { OpcodesBCHCHIPs } from './bch-chips-opcodes.js';
 import {
   cloneAuthenticationProgramStateBCHCHIPs,
+  ConsensusBCHCHIPs,
   createAuthenticationProgramStateBCHCHIPs,
 } from './bch-chips-types.js';
 
@@ -194,7 +210,9 @@ export const createInstructionSetBCHCHIPs = (
   AuthenticationProgramStateBCHCHIPs
 > => {
   const conditionallyPush =
-    pushOperationChipLoops<AuthenticationProgramStateBCHCHIPs>();
+    pushOperationChipLoops<AuthenticationProgramStateBCHCHIPs>(
+      ConsensusBCHCHIPs.maximumStackItemLength,
+    );
   return {
     clone: cloneAuthenticationProgramStateBCHCHIPs,
     continue: (state) =>
@@ -211,7 +229,14 @@ export const createInstructionSetBCHCHIPs = (
       const lockingInstructions =
         decodeAuthenticationInstructions(lockingBytecode);
       const initialState = createAuthenticationProgramStateBCHCHIPs({
+        hashDigestIterationCost: standard
+          ? ConsensusOperationCostBCHCHIPs.standardHashDigestIterationCost
+          : ConsensusOperationCostBCHCHIPs.consensusHashDigestIterationCost,
         instructions: unlockingInstructions,
+        maximumHashDigestIterations: maximumHashDigestIterationsBCHCHIPs(
+          unlockingBytecode.length,
+          standard,
+        ),
         program,
         stack: [],
       });
@@ -258,19 +283,26 @@ export const createInstructionSetBCHCHIPs = (
       }
       const lockingResult = stateEvaluate(
         createAuthenticationProgramStateBCHCHIPs({
+          hashDigestIterationCost: unlockingResult.hashDigestIterationCost,
+          hashDigestIterations: unlockingResult.hashDigestIterations,
           instructions: lockingInstructions,
+          maximumHashDigestIterations:
+            unlockingResult.maximumHashDigestIterations,
+          operationCost: unlockingResult.operationCost,
           program,
           stack: unlockingResult.stack,
         }),
       );
-      if (!isPayToScriptHash20(lockingBytecode)) {
+      const p2sh20 = isPayToScriptHash20(lockingBytecode);
+      const p2sh32 = isPayToScriptHash32(lockingBytecode);
+      if (!p2sh20 && !p2sh32) {
         return lockingResult;
       }
       const p2shStack = cloneStack(unlockingResult.stack);
       // eslint-disable-next-line functional/immutable-data
       const p2shScript = p2shStack.pop() ?? Uint8Array.of();
 
-      if (p2shStack.length === 0 && isWitnessProgram(p2shScript)) {
+      if (p2sh20 && p2shStack.length === 0 && isWitnessProgram(p2shScript)) {
         return lockingResult;
       }
 
@@ -282,7 +314,12 @@ export const createInstructionSetBCHCHIPs = (
           }
         : stateEvaluate(
             createAuthenticationProgramStateBCHCHIPs({
+              hashDigestIterationCost: lockingResult.hashDigestIterationCost,
+              hashDigestIterations: lockingResult.hashDigestIterations,
               instructions: p2shInstructions,
+              maximumHashDigestIterations:
+                lockingResult.maximumHashDigestIterations,
+              operationCost: lockingResult.operationCost,
               program,
               stack: p2shStack,
             }),
@@ -439,12 +476,15 @@ export const createInstructionSetBCHCHIPs = (
       [OpcodesBCHCHIPs.OP_NOP]: conditionallyEvaluateChipLoops(opNop),
       [OpcodesBCHCHIPs.OP_VER]:
         conditionallyEvaluateChipLoops(reservedOperation),
-      [OpcodesBCHCHIPs.OP_IF]: opIfChipLoops,
-      [OpcodesBCHCHIPs.OP_NOTIF]: opNotIfChipLoops,
+      [OpcodesBCHCHIPs.OP_IF]: chargeInstructionCostChipLoops(opIfChipLoops),
+      [OpcodesBCHCHIPs.OP_NOTIF]:
+        chargeInstructionCostChipLoops(opNotIfChipLoops),
       [OpcodesBCHCHIPs.OP_BEGIN]: conditionallyEvaluateChipLoops(opBegin),
       [OpcodesBCHCHIPs.OP_UNTIL]: conditionallyEvaluateChipLoops(opUntil),
-      [OpcodesBCHCHIPs.OP_ELSE]: opElseChipLoops,
-      [OpcodesBCHCHIPs.OP_ENDIF]: opEndIfChipLoops,
+      [OpcodesBCHCHIPs.OP_ELSE]:
+        chargeInstructionCostChipLoops(opElseChipLoops),
+      [OpcodesBCHCHIPs.OP_ENDIF]:
+        chargeInstructionCostChipLoops(opEndIfChipLoops),
       [OpcodesBCHCHIPs.OP_VERIFY]: conditionallyEvaluateChipLoops(opVerify),
       [OpcodesBCHCHIPs.OP_RETURN]: conditionallyEvaluateChipLoops(opReturn),
       [OpcodesBCHCHIPs.OP_TOALTSTACK]:
@@ -480,10 +520,15 @@ export const createInstructionSetBCHCHIPs = (
       [OpcodesBCHCHIPs.OP_EQUAL]: conditionallyEvaluateChipLoops(opEqual),
       [OpcodesBCHCHIPs.OP_EQUALVERIFY]:
         conditionallyEvaluateChipLoops(opEqualVerify),
-      [OpcodesBCHCHIPs.OP_RESERVED1]:
-        conditionallyEvaluateChipLoops(reservedOperation),
-      [OpcodesBCHCHIPs.OP_RESERVED2]:
-        conditionallyEvaluateChipLoops(reservedOperation),
+      [OpcodesBCHCHIPs.OP_RESERVED1]: disabledOperation,
+      [OpcodesBCHCHIPs.OP_RESERVED2]: disabledOperation,
+      [OpcodesBCHCHIPs.OP_ECADD]: conditionallyEvaluateChipLoops(opEcAdd),
+      [OpcodesBCHCHIPs.OP_ECMUL]: conditionallyEvaluateChipLoops(opEcMul),
+      [OpcodesBCHCHIPs.OP_MODINV]: conditionallyEvaluateChipLoops(opModInv),
+      [OpcodesBCHCHIPs.OP_ECMULTGEN]:
+        conditionallyEvaluateChipLoops(opEcMultGen),
+      [OpcodesBCHCHIPs.OP_ECMULTMULTI]:
+        conditionallyEvaluateChipLoops(opEcMultMulti),
       [OpcodesBCHCHIPs.OP_1ADD]: conditionallyEvaluateChipLoops(op1Add),
       [OpcodesBCHCHIPs.OP_1SUB]: conditionallyEvaluateChipLoops(op1Sub),
       [OpcodesBCHCHIPs.OP_2MUL]: disabledOperation,
@@ -518,19 +563,19 @@ export const createInstructionSetBCHCHIPs = (
       [OpcodesBCHCHIPs.OP_MAX]: conditionallyEvaluateChipLoops(opMax),
       [OpcodesBCHCHIPs.OP_WITHIN]: conditionallyEvaluateChipLoops(opWithin),
       [OpcodesBCHCHIPs.OP_RIPEMD160]: conditionallyEvaluateChipLoops(
-        opRipemd160({ ripemd160 }),
+        opRipemd160ChipLimits({ ripemd160 }),
       ),
       [OpcodesBCHCHIPs.OP_SHA1]: conditionallyEvaluateChipLoops(
-        opSha1({ sha1 }),
+        opSha1ChipLimits({ sha1 }),
       ),
       [OpcodesBCHCHIPs.OP_SHA256]: conditionallyEvaluateChipLoops(
-        opSha256({ sha256 }),
+        opSha256ChipLimits({ sha256 }),
       ),
       [OpcodesBCHCHIPs.OP_HASH160]: conditionallyEvaluateChipLoops(
-        opHash160({ ripemd160, sha256 }),
+        opHash160ChipLimits({ ripemd160, sha256 }),
       ),
       [OpcodesBCHCHIPs.OP_HASH256]: conditionallyEvaluateChipLoops(
-        opHash256({ sha256 }),
+        opHash256ChipLimits({ sha256 }),
       ),
       [OpcodesBCHCHIPs.OP_CODESEPARATOR]:
         conditionallyEvaluateChipLoops(opCodeSeparator),

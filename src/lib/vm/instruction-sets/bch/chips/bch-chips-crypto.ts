@@ -7,11 +7,6 @@ import {
 } from '../../../../crypto/crypto.js';
 import { binToHex } from '../../../../format/format.js';
 import type {
-  AuthenticationProgramStateError,
-  AuthenticationProgramStateMinimum,
-  AuthenticationProgramStateResourceLimitsBCHCHIPs,
-  AuthenticationProgramStateSignatureAnalysis,
-  AuthenticationProgramStateStack,
   Operation,
   Ripemd160,
   Secp256k1,
@@ -39,6 +34,11 @@ import {
 } from '../../common/common.js';
 import { SigningSerializationTypesBCH2023 } from '../2023/bch-2023.js';
 
+import {
+  chargeOperationCostBCHCHIPs,
+  ConsensusOperationCostBCHCHIPs,
+  hashDigestIterationCostBCHCHIPs,
+} from './bch-chips-costs.js';
 import { AuthenticationErrorBCHCHIPs } from './bch-chips-errors.js';
 import type { AuthenticationProgramStateBCHCHIPs } from './bch-chips-types.js';
 import { ConsensusBCHCHIPs } from './bch-chips-types.js';
@@ -60,33 +60,49 @@ export const hashDigestIterations = (messageLength: number) =>
  * @param messageLength - the message length
  * @param operation - the operation to execute if no error occurred
  */
+// eslint-disable-next-line complexity
 export const incrementHashDigestIterations = <
-  State extends AuthenticationProgramStateError &
-    AuthenticationProgramStateResourceLimitsBCHCHIPs,
->(
-  state: State,
-  messageLength: number,
-  operation: (nextState: State) => State,
-) => {
+  State extends AuthenticationProgramStateBCHCHIPs,
+>({
+  state,
+  messageLength,
+  operation,
+  isDouble = false,
+}: {
+  state: State;
+  messageLength: number;
+  operation: (nextState: State) => State;
+  isDouble?: boolean;
+}) => {
   const requiredTotalIterations =
-    state.hashDigestIterations + hashDigestIterations(messageLength);
-  if (requiredTotalIterations > ConsensusBCHCHIPs.maximumHashDigestIterations) {
+    state.hashDigestIterations +
+    hashDigestIterations(messageLength) +
+    (isDouble ? 1 : 0);
+  if (
+    requiredTotalIterations >
+    (state.maximumHashDigestIterations ??
+      ConsensusBCHCHIPs.maximumHashDigestIterations)
+  ) {
     return applyError(
       state,
       AuthenticationErrorBCHCHIPs.excessiveHashing,
       `Required cumulative iterations: ${requiredTotalIterations}`,
     );
   }
-  return operation(state);
+  const charged = chargeOperationCostBCHCHIPs(
+    state,
+    (hashDigestIterations(messageLength) + (isDouble ? 1 : 0)) *
+      hashDigestIterationCostBCHCHIPs(state),
+  );
+  if (charged.error !== undefined) return charged;
+  return operation({
+    ...charged,
+    hashDigestIterations: requiredTotalIterations,
+  });
 };
 
 export const opRipemd160ChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateMinimum &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateStack,
-  >(
+  <State extends AuthenticationProgramStateBCHCHIPs>(
     {
       ripemd160,
     }: {
@@ -95,18 +111,16 @@ export const opRipemd160ChipLimits =
   ): Operation<State> =>
   (state: State) =>
     useOneStackItem(state, (nextState, [value]) =>
-      incrementHashDigestIterations(nextState, value.length, (finalState) =>
-        pushToStack(finalState, ripemd160.hash(value)),
-      ),
+      incrementHashDigestIterations({
+        messageLength: value.length,
+        operation: (finalState) =>
+          pushToStack(finalState, ripemd160.hash(value)),
+        state: nextState,
+      }),
     );
 
 export const opSha1ChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateMinimum &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateStack,
-  >(
+  <State extends AuthenticationProgramStateBCHCHIPs>(
     {
       sha1,
     }: {
@@ -115,18 +129,15 @@ export const opSha1ChipLimits =
   ): Operation<State> =>
   (state: State) =>
     useOneStackItem(state, (nextState, [value]) =>
-      incrementHashDigestIterations(nextState, value.length, (finalState) =>
-        pushToStack(finalState, sha1.hash(value)),
-      ),
+      incrementHashDigestIterations({
+        messageLength: value.length,
+        operation: (finalState) => pushToStack(finalState, sha1.hash(value)),
+        state: nextState,
+      }),
     );
 
 export const opSha256ChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateMinimum &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateStack,
-  >(
+  <State extends AuthenticationProgramStateBCHCHIPs>(
     {
       sha256,
     }: {
@@ -137,18 +148,15 @@ export const opSha256ChipLimits =
   ): Operation<State> =>
   (state: State) =>
     useOneStackItem(state, (nextState, [value]) =>
-      incrementHashDigestIterations(nextState, value.length, (finalState) =>
-        pushToStack(finalState, sha256.hash(value)),
-      ),
+      incrementHashDigestIterations({
+        messageLength: value.length,
+        operation: (finalState) => pushToStack(finalState, sha256.hash(value)),
+        state: nextState,
+      }),
     );
 
 export const opHash160ChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateMinimum &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateStack,
-  >(
+  <State extends AuthenticationProgramStateBCHCHIPs>(
     {
       ripemd160,
       sha256,
@@ -159,18 +167,17 @@ export const opHash160ChipLimits =
   ): Operation<State> =>
   (state: State) =>
     useOneStackItem(state, (nextState, [value]) =>
-      incrementHashDigestIterations(nextState, value.length, (finalState) =>
-        pushToStack(finalState, ripemd160.hash(sha256.hash(value))),
-      ),
+      incrementHashDigestIterations({
+        isDouble: true,
+        messageLength: value.length,
+        operation: (finalState) =>
+          pushToStack(finalState, ripemd160.hash(sha256.hash(value))),
+        state: nextState,
+      }),
     );
 
 export const opHash256ChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateMinimum &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateStack,
-  >(
+  <State extends AuthenticationProgramStateBCHCHIPs>(
     {
       sha256,
     }: {
@@ -181,9 +188,13 @@ export const opHash256ChipLimits =
   ): Operation<State> =>
   (state: State) =>
     useOneStackItem(state, (nextState, [value]) =>
-      incrementHashDigestIterations(nextState, value.length, (finalState) =>
-        pushToStack(finalState, hash256(value, sha256)),
-      ),
+      incrementHashDigestIterations({
+        isDouble: true,
+        messageLength: value.length,
+        operation: (finalState) =>
+          pushToStack(finalState, hash256(value, sha256)),
+        state: nextState,
+      }),
     );
 
 export const opCheckSigChipLimits =
@@ -228,27 +239,48 @@ export const opCheckSigChipLimits =
       const { signingSerializationType, signature } = decodeBitcoinSignature(
         bitcoinEncodedSignature,
       );
+      const signatureCharged = chargeOperationCostBCHCHIPs(
+        state,
+        signature.length === 0
+          ? 0
+          : ConsensusOperationCostBCHCHIPs.signatureCheckCost,
+      );
+      if (signatureCharged.error !== undefined) return signatureCharged;
 
       const serialization = generateSigningSerializationBCH(
-        state.program,
+        signatureCharged.program,
         { coveredBytecode, signingSerializationType },
         sha256,
       );
       const requiredTotalIterations =
-        state.hashDigestIterations + hashDigestIterations(serialization.length);
+        signatureCharged.hashDigestIterations +
+        hashDigestIterations(serialization.length) +
+        1;
       if (
-        requiredTotalIterations > ConsensusBCHCHIPs.maximumHashDigestIterations
+        requiredTotalIterations >
+        (signatureCharged.maximumHashDigestIterations ??
+          ConsensusBCHCHIPs.maximumHashDigestIterations)
       ) {
         return applyError(
-          state,
+          signatureCharged,
           AuthenticationErrorBCHCHIPs.excessiveHashing,
           `Required cumulative iterations: ${requiredTotalIterations}`,
         );
       }
+      const hashCharged = chargeOperationCostBCHCHIPs(
+        signatureCharged,
+        (hashDigestIterations(serialization.length) + 1) *
+          hashDigestIterationCostBCHCHIPs(signatureCharged),
+      );
+      if (hashCharged.error !== undefined) return hashCharged;
+      const finalState = {
+        ...hashCharged,
+        hashDigestIterations: requiredTotalIterations,
+      };
       const digest = hash256(serialization, sha256);
 
       // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
-      state.signedMessages.push({ digest, serialization });
+      finalState.signedMessages.push({ digest, serialization });
 
       const useSchnorr =
         signature.length === ConsensusCommon.schnorrSignatureLength;
@@ -257,8 +289,11 @@ export const opCheckSigChipLimits =
         : secp256k1.verifySignatureDERLowS(signature, publicKey, digest);
 
       return !success && signature.length !== 0
-        ? applyError(state, AuthenticationErrorCommon.nonNullSignatureFailure)
-        : pushToStack(state, booleanToVmNumber(success));
+        ? applyError(
+            finalState,
+            AuthenticationErrorCommon.nonNullSignatureFailure,
+          )
+        : pushToStack(finalState, booleanToVmNumber(success));
     });
 
 const enum Multisig {
@@ -318,14 +353,22 @@ export const opCheckMultiSigChipLimits =
             );
           }
 
+          const signatureCostCharged = chargeOperationCostBCHCHIPs(
+            nextState,
+            requiredApprovingPublicKeys *
+              ConsensusOperationCostBCHCHIPs.signatureCheckCost,
+          );
+          if (signatureCostCharged.error !== undefined)
+            return signatureCostCharged;
+
           const signatures =
             requiredApprovingPublicKeys > 0
               ? // eslint-disable-next-line functional/immutable-data
-                nextState.stack.splice(-requiredApprovingPublicKeys)
+                signatureCostCharged.stack.splice(-requiredApprovingPublicKeys)
               : [];
 
           return useOneStackItem(
-            nextState,
+            signatureCostCharged,
             // eslint-disable-next-line complexity
             (finalState, [protocolBugValue]) => {
               if (protocolBugValue.length !== 0) {
@@ -382,23 +425,35 @@ export const opCheckMultiSigChipLimits =
                   decodeBitcoinSignature(bitcoinEncodedSignature);
 
                 const serialization = generateSigningSerializationBCH(
-                  state.program,
+                  finalState.program,
                   { coveredBytecode, signingSerializationType },
                   sha256,
                 );
                 const requiredTotalIterations =
-                  state.hashDigestIterations +
-                  hashDigestIterations(serialization.length);
+                  finalState.hashDigestIterations +
+                  hashDigestIterations(serialization.length) +
+                  1;
                 if (
                   requiredTotalIterations >
-                  ConsensusBCHCHIPs.maximumHashDigestIterations
+                  (finalState.maximumHashDigestIterations ??
+                    ConsensusBCHCHIPs.maximumHashDigestIterations)
                 ) {
                   return applyError(
-                    state,
+                    finalState,
                     AuthenticationErrorBCHCHIPs.excessiveHashing,
                     `Required cumulative iterations: ${requiredTotalIterations}`,
                   );
                 }
+                const hashCharged = chargeOperationCostBCHCHIPs(
+                  finalState,
+                  (hashDigestIterations(serialization.length) + 1) *
+                    hashDigestIterationCostBCHCHIPs(finalState),
+                );
+                if (hashCharged.error !== undefined) return hashCharged;
+                // eslint-disable-next-line functional/immutable-data, functional/no-expression-statements
+                finalState.operationCost = hashCharged.operationCost;
+                // eslint-disable-next-line functional/immutable-data, functional/no-expression-statements
+                finalState.hashDigestIterations = requiredTotalIterations;
                 const digest = hash256(serialization, sha256);
 
                 // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
@@ -483,12 +538,7 @@ export const opCheckMultiSigVerifyChipLimits = <
   );
 
 export const opCheckDataSigChipLimits =
-  <
-    State extends AuthenticationProgramStateError &
-      AuthenticationProgramStateResourceLimitsBCHCHIPs &
-      AuthenticationProgramStateSignatureAnalysis &
-      AuthenticationProgramStateStack,
-  >({
+  <State extends AuthenticationProgramStateBCHCHIPs>({
     secp256k1,
     sha256,
   }: {
@@ -514,21 +564,41 @@ export const opCheckDataSigChipLimits =
           AuthenticationErrorCommon.invalidPublicKeyEncoding,
         );
       }
+      const signatureCharged = chargeOperationCostBCHCHIPs(
+        nextState,
+        signature.length === 0
+          ? 0
+          : ConsensusOperationCostBCHCHIPs.signatureCheckCost,
+      );
+      if (signatureCharged.error !== undefined) return signatureCharged;
       const requiredTotalIterations =
-        state.hashDigestIterations + hashDigestIterations(message.length);
+        signatureCharged.hashDigestIterations +
+        hashDigestIterations(message.length);
       if (
-        requiredTotalIterations > ConsensusBCHCHIPs.maximumHashDigestIterations
+        requiredTotalIterations >
+        (signatureCharged.maximumHashDigestIterations ??
+          ConsensusBCHCHIPs.maximumHashDigestIterations)
       ) {
         return applyError(
-          state,
+          signatureCharged,
           AuthenticationErrorBCHCHIPs.excessiveHashing,
           `Required cumulative iterations: ${requiredTotalIterations}`,
         );
       }
+      const hashCharged = chargeOperationCostBCHCHIPs(
+        signatureCharged,
+        hashDigestIterations(message.length) *
+          hashDigestIterationCostBCHCHIPs(signatureCharged),
+      );
+      if (hashCharged.error !== undefined) return hashCharged;
+      const finalState = {
+        ...hashCharged,
+        hashDigestIterations: requiredTotalIterations,
+      };
       const digest = sha256.hash(message);
 
       // eslint-disable-next-line functional/no-expression-statements, functional/immutable-data
-      nextState.signedMessages.push({ digest, message });
+      finalState.signedMessages.push({ digest, message });
 
       const useSchnorr =
         signature.length === ConsensusCommon.schnorrSignatureLength;
@@ -538,17 +608,14 @@ export const opCheckDataSigChipLimits =
 
       return !success && signature.length !== 0
         ? applyError(
-            nextState,
+            finalState,
             AuthenticationErrorCommon.nonNullSignatureFailure,
           )
-        : pushToStack(nextState, booleanToVmNumber(success));
+        : pushToStack(finalState, booleanToVmNumber(success));
     });
 
 export const opCheckDataSigVerifyChipLimits = <
-  State extends AuthenticationProgramStateError &
-    AuthenticationProgramStateResourceLimitsBCHCHIPs &
-    AuthenticationProgramStateSignatureAnalysis &
-    AuthenticationProgramStateStack,
+  State extends AuthenticationProgramStateBCHCHIPs,
 >(
   {
     secp256k1,
