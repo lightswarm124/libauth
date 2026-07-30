@@ -36,6 +36,17 @@ Libauth is designed to be **flexible**, **lightweight**, and **easily auditable*
 - **Better auditability** – Beyond having no dependencies of its own, Libauth's [functional programming](https://en.wikipedia.org/wiki/Functional_programming) approach makes auditing critical code easier: smaller bundles, smaller functions, and less churn between versions (fewer cascading changes to object-oriented interfaces).
 - **Fully-portable** – No platform-specific APIs are ever used, so the same code paths are used across all JavaScript environments (reducing the auditable "surface area" and simplifying library development).
 
+## Experimental BCH EC-opcode branch
+
+The `prototype/ec-opcodes-secp256k1` branch in the
+[`lightswarm124/libauth` fork](https://github.com/lightswarm124/libauth/tree/prototype/ec-opcodes-secp256k1)
+contains a locally modified, experimental implementation of proposed BCH
+secp256k1 EC opcodes for benchmarking. It is not upstream Libauth, is not part
+of the published `@bitauth/libauth` package, and must not be treated as
+consensus-ready BCH node behavior. See
+[`docs/experimental-bch-ec-opcodes.md`](./docs/experimental-bch-ec-opcodes.md)
+for the scope and limitations.
+
 ## Quick Start
 
 To get started, install `@bitauth/libauth`:
