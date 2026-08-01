@@ -298,6 +298,20 @@ export const createInstructionSetBCHCHIPs = (
       if (!p2sh20 && !p2sh32) {
         return lockingResult;
       }
+      // BCHN evaluates the P2SH locking program first and requires its
+      // result to be truthy before evaluating the redeem script. Without this
+      // check, a mismatched P2SH32 hash could still reach a valid redeem
+      // script and incorrectly pass transaction verification.
+      if (
+        lockingResult.error !== undefined ||
+        lockingResult.stack.length === 0 ||
+        !stackItemIsTruthy(lockingResult.stack.at(-1)!)
+      ) {
+        return applyError(
+          lockingResult,
+          AuthenticationErrorCommon.unsuccessfulEvaluation,
+        );
+      }
       const p2shStack = cloneStack(unlockingResult.stack);
       // eslint-disable-next-line functional/immutable-data
       const p2shScript = p2shStack.pop() ?? Uint8Array.of();

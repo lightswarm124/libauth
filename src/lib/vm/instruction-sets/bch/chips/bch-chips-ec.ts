@@ -29,6 +29,8 @@ const SCALAR_BITS = 256;
 type Point = { x: bigint; y: bigint };
 type JacobianPoint = { x: bigint; y: bigint; z: bigint };
 
+const INFINITY: JacobianPoint = { x: ZERO, y: ONE, z: ZERO };
+
 const mod = (value: bigint) => {
   const result = value % P;
   return result < ZERO ? result + P : result;
@@ -90,8 +92,8 @@ const toJacobian = (point: Point): JacobianPoint => ({
   z: ONE,
 });
 
-const jacobianDouble = (point: JacobianPoint): JacobianPoint | undefined => {
-  if (point.y === ZERO) return undefined;
+const jacobianDouble = (point: JacobianPoint): JacobianPoint => {
+  if (point.z === ZERO || point.y === ZERO) return INFINITY;
   const yy = mod(point.y * point.y);
   const yyyy = mod(yy * yy);
   const xx = mod(point.x * point.x);
@@ -107,7 +109,9 @@ const jacobianDouble = (point: JacobianPoint): JacobianPoint | undefined => {
 const jacobianAdd = (
   first: JacobianPoint,
   second: JacobianPoint,
-): JacobianPoint | undefined => {
+): JacobianPoint => {
+  if (first.z === ZERO) return second;
+  if (second.z === ZERO) return first;
   const z1z1 = mod(first.z * first.z);
   const z2z2 = mod(second.z * second.z);
   const u1 = mod(first.x * z2z2);
@@ -118,7 +122,7 @@ const jacobianAdd = (
   const r = mod(s2 - s1);
 
   if (h === ZERO) {
-    if (r !== ZERO) return undefined;
+    if (r !== ZERO) return INFINITY;
     return jacobianDouble(first);
   }
 
@@ -129,6 +133,35 @@ const jacobianAdd = (
   const x = mod(doubledR * doubledR - j - 2n * v);
   const y = mod(doubledR * (v - x) - 2n * s1 * j);
   const z = mod(((first.z + second.z) ** 2n - z1z1 - z2z2) * h);
+  return { x, y, z };
+};
+
+/** Jacobian + affine addition. The second point always has Z = 1. */
+const jacobianMixedAdd = (
+  first: JacobianPoint,
+  second: JacobianPoint,
+): JacobianPoint => {
+  if (first.z === ZERO) return second;
+  if (second.z !== ONE) return jacobianAdd(first, second);
+
+  const z1z1 = mod(first.z * first.z);
+  const u2 = mod(second.x * z1z1);
+  const s2 = mod(second.y * first.z * z1z1);
+  const h = mod(u2 - first.x);
+  const r = mod(s2 - first.y);
+
+  if (h === ZERO) {
+    if (r !== ZERO) return INFINITY;
+    return jacobianDouble(first);
+  }
+
+  const i = mod(4n * h * h);
+  const j = mod(h * i);
+  const doubledR = mod(2n * r);
+  const v = mod(first.x * i);
+  const x = mod(doubledR * doubledR - j - 2n * v);
+  const y = mod(doubledR * (v - x) - 2n * first.y * j);
+  const z = mod(2n * first.z * h);
   return { x, y, z };
 };
 
@@ -143,36 +176,73 @@ const fromJacobian = (point: JacobianPoint): Point | undefined => {
 };
 
 const add = (a: Point, b: Point): Point | undefined =>
-  fromJacobian(
-    jacobianAdd(toJacobian(a), toJacobian(b)) ?? { x: ZERO, y: ONE, z: ZERO },
-  );
+  fromJacobian(jacobianAdd(toJacobian(a), toJacobian(b)));
 
 /** Fixed 256-step left-to-right binary scalar multiplication. */
 const multiply = (point: Point, scalar: bigint): Point | undefined => {
   if (scalar < ONE || scalar >= N) return undefined;
-  // eslint-disable-next-line @typescript-eslint/init-declarations
-  let result: JacobianPoint | undefined;
+  let result = INFINITY;
   const base = toJacobian(point);
   for (let bit = SCALAR_BITS - 1; bit >= 0; bit -= 1) {
-    if (result !== undefined) result = jacobianDouble(result);
+    result = jacobianDouble(result);
     if (((scalar >> BigInt(bit)) & ONE) !== ZERO)
-      result = result === undefined ? base : jacobianAdd(result, base);
+      result = jacobianMixedAdd(result, base);
   }
-  return result === undefined ? undefined : fromJacobian(result);
+  return fromJacobian(result);
 };
 
-const multiplyJacobian = (
-  point: Point,
-  scalar: bigint,
-): JacobianPoint | undefined => {
+// A fixed four-bit window table is bounded and independent of transaction
+// input. It is used only for multiplication by the fixed generator. Keeping
+// the table in Jacobian coordinates avoids an inversion during construction.
+const FIXED_GENERATOR_TABLE: readonly JacobianPoint[] = (() => {
+  const table: JacobianPoint[] = [];
+  let current = toJacobian(G);
+  for (let index = 0; index < 16; index += 1) {
+    table.push(current);
+    current = jacobianAdd(current, toJacobian(G));
+  }
+  return table;
+})();
+
+/** Fixed-window multiplication by G with a bounded 16-point table. */
+const multiplyGenerator = (scalar: bigint): Point | undefined => {
   if (scalar < ONE || scalar >= N) return undefined;
-  // eslint-disable-next-line @typescript-eslint/init-declarations
-  let result: JacobianPoint | undefined;
-  const base = toJacobian(point);
+  let result = INFINITY;
+  const windows = SCALAR_BITS / 4;
+  for (let window = windows - 1; window >= 0; window -= 1) {
+    result = jacobianDouble(result);
+    result = jacobianDouble(result);
+    result = jacobianDouble(result);
+    result = jacobianDouble(result);
+    const digit = Number((scalar >> BigInt(window * 4)) & 0xfn);
+    if (digit !== 0)
+      result = jacobianAdd(result, FIXED_GENERATOR_TABLE[digit - 1]!);
+  }
+  return fromJacobian(result);
+};
+
+type ParsedMultiScalarTerm = {
+  point: Point;
+  scalar: bigint;
+  jacobian: JacobianPoint;
+};
+
+/**
+ * Straus-style simultaneous multiplication. It uses one bounded doubling
+ * per scalar bit and at most one mixed addition per set bit per term. This is
+ * an optimization of the generic independent-multiplication path; the
+ * existing per-term cost remains conservative until this path is reviewed.
+ */
+const multiplyMultiJacobian = (
+  terms: readonly ParsedMultiScalarTerm[],
+): JacobianPoint => {
+  let result = INFINITY;
   for (let bit = SCALAR_BITS - 1; bit >= 0; bit -= 1) {
-    if (result !== undefined) result = jacobianDouble(result);
-    if (((scalar >> BigInt(bit)) & ONE) !== ZERO)
-      result = result === undefined ? base : jacobianAdd(result, base);
+    result = jacobianDouble(result);
+    for (const term of terms) {
+      if (((term.scalar >> BigInt(bit)) & ONE) !== ZERO)
+        result = jacobianMixedAdd(result, term.jacobian);
+    }
   }
   return result;
 };
@@ -256,7 +326,7 @@ export const opEcMultGen = (state: AuthenticationProgramStateBCHCHIPs) =>
     const scalar = read(scalarBytes);
     return scalar === undefined
       ? failure(charged, 'OP_ECMULTGEN received a non-canonical scalar.')
-      : pointResult(charged, multiply(G, scalar), 'OP_ECMULTGEN');
+      : pointResult(charged, multiplyGenerator(scalar), 'OP_ECMULTGEN');
   });
 
 /** Maps x_1, y_1, scalar_1, ..., x_n, y_n, scalar_n, count to xR, yR. */
@@ -288,9 +358,7 @@ export const opEcMultMulti = (state: AuthenticationProgramStateBCHCHIPs) =>
     if (charged.stack.length < termCount * 3)
       return failure(charged, 'OP_ECMULTMULTI received too few terms.');
     const terms = charged.stack.splice(-termCount * 3);
-    const parsed: { point: Point; scalar: bigint }[] = [];
-    // eslint-disable-next-line @typescript-eslint/init-declarations
-    let total: JacobianPoint | undefined;
+    const parsed: ParsedMultiScalarTerm[] = [];
     for (let index = 0; index < termCount; index += 1) {
       const x = terms[index * 3]!;
       const y = terms[index * 3 + 1]!;
@@ -301,22 +369,8 @@ export const opEcMultMulti = (state: AuthenticationProgramStateBCHCHIPs) =>
         return failure(charged, 'OP_ECMULTMULTI received an invalid term.');
       if (scalar < ONE || scalar >= N)
         return failure(charged, 'OP_ECMULTMULTI received an invalid scalar.');
-      parsed.push({ point, scalar });
+      parsed.push({ point, scalar, jacobian: toJacobian(point) });
     }
-    for (const termInput of parsed) {
-      const term = multiplyJacobian(termInput.point, termInput.scalar);
-      if (term === undefined)
-        return failure(charged, 'OP_ECMULTMULTI received an invalid scalar.');
-      total = total === undefined ? term : jacobianAdd(total, term);
-      if (total === undefined)
-        return failure(
-          charged,
-          'OP_ECMULTMULTI produced the point at infinity.',
-        );
-    }
-    return pointResult(
-      charged,
-      total === undefined ? undefined : fromJacobian(total),
-      'OP_ECMULTMULTI',
-    );
+    const total = multiplyMultiJacobian(parsed);
+    return pointResult(charged, fromJacobian(total), 'OP_ECMULTMULTI');
   });

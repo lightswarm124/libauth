@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-non-null-assertion, prefer-template, import/order */
 import test from 'ava';
+import { createHash } from 'node:crypto';
 import {
   opEcAdd,
   opEcMul,
@@ -8,6 +9,7 @@ import {
   opModInv,
 } from './bch-chips-ec.js';
 import { createInstructionSetBCHCHIPs } from './bch-chips-instruction-set.js';
+import { createVirtualMachineBCHCHIPs } from './bch-chips-vm.js';
 import { OpcodesBCHCHIPs } from './bch-chips-opcodes.js';
 import { AuthenticationErrorCommon } from '../../common/errors.js';
 import {
@@ -40,6 +42,13 @@ const state = (...stack: Uint8Array[]) =>
     signedMessages: [],
     stack,
   }) as any;
+const longBudgetState = (...stack: Uint8Array[]) => ({
+  ...state(...stack),
+  program: {
+    inputIndex: 0,
+    transaction: { inputs: [{ unlockingBytecode: new Uint8Array(200) }] },
+  },
+});
 const Gx = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
 const Gy = '483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8';
 const NegGy =
@@ -112,6 +121,78 @@ test('OP_ECADD rejects infinity for a non-generator point', (t) => {
   );
   t.truthy(result.error);
   t.deepEqual(result.stack, []);
+});
+
+test('P2SH32 rejects a redeem script whose source hash does not match', (t) => {
+  const redeem = Uint8Array.of(OpcodesBCHCHIPs.OP_1);
+  const hash = createHash('sha256')
+    .update(createHash('sha256').update(redeem).digest())
+    .digest();
+  const sourceLockingBytecode = Uint8Array.from([
+    OpcodesBCHCHIPs.OP_HASH256,
+    0x20,
+    ...hash,
+    OpcodesBCHCHIPs.OP_EQUAL,
+  ]);
+  sourceLockingBytecode[2] ^= 1;
+  const program = {
+    transaction: {
+      inputs: [
+        {
+          unlockingBytecode: Uint8Array.from([0x01, ...redeem]),
+          outpointTransactionHash: new Uint8Array(32),
+          outpointIndex: 0,
+          sequenceNumber: 0xffffffff,
+        },
+      ],
+      outputs: [{ lockingBytecode: new Uint8Array(50), valueSatoshis: 1n }],
+    },
+    sourceOutputs: [
+      { lockingBytecode: sourceLockingBytecode, valueSatoshis: 100_000n },
+    ],
+    inputIndex: 0,
+  } as any;
+  const result = createVirtualMachineBCHCHIPs(false).verify(program);
+  t.is(
+    createVirtualMachineBCHCHIPs(false).verify({
+      ...program,
+      sourceOutputs: [
+        {
+          ...program.sourceOutputs[0],
+          lockingBytecode: Uint8Array.from([
+            OpcodesBCHCHIPs.OP_HASH256,
+            0x20,
+            ...hash,
+            OpcodesBCHCHIPs.OP_EQUAL,
+          ]),
+        },
+      ],
+    }),
+    true,
+  );
+  t.not(result, true);
+});
+
+test('OP_ECMULTMULTI permits intermediate infinity when the final result is valid', (t) => {
+  const result = opEcMultMulti(
+    longBudgetState(
+      bin(Gx),
+      bin(Gy),
+      bin('00'.repeat(31) + '01'),
+      bin(Gx),
+      bin(Gy),
+      bin('fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140'),
+      bin(Gx),
+      bin(Gy),
+      bin('00'.repeat(31) + '02'),
+      bin('00'.repeat(31) + '03'),
+    ),
+  );
+  t.is(result.error, undefined);
+  t.deepEqual(
+    result.stack.map((v: Uint8Array) => Buffer.from(v).toString('hex')),
+    [TwoGx, TwoGy],
+  );
 });
 
 test('scalar zero and scalar n fail before curve work', (t) => {
@@ -256,6 +337,21 @@ test('OP_ECMULTGEN computes 2G', (t) => {
     result.stack.map((v: Uint8Array) => Buffer.from(v).toString('hex')),
     [TwoGx, TwoGy],
   );
+});
+
+test('fixed-window ECMULTGEN agrees with generic ECMUL', (t) => {
+  for (const scalar of [
+    '00'.repeat(31) + '01',
+    '00'.repeat(31) + '02',
+    '00'.repeat(31) + '03',
+    'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140',
+  ]) {
+    const fixed = opEcMultGen(state(bin(scalar)));
+    const generic = opEcMul(state(bin(Gx), bin(Gy), bin(scalar)));
+    t.is(fixed.error, undefined);
+    t.is(generic.error, undefined);
+    t.deepEqual(fixed.stack, generic.stack);
+  }
 });
 
 test('OP_ECMULTMULTI computes G + G', (t) => {
